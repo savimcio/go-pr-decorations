@@ -1,0 +1,5 @@
+# Local Claude Code orchestration tooling — not part of the deliverable
+.claude/
+
+# Go coverage artifacts (when run in a consuming repo)
+coverage.out
