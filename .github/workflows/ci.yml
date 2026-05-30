@@ -1,0 +1,57 @@
+# CI
+#
+# External repositories consume the reusable workflow directly, e.g.:
+#
+#   jobs:
+#     go:
+#       uses: <owner>/<repo>/.github/workflows/go-pr-decorations.yml@<ref>
+#       secrets: inherit
+#
+# This ci.yml demonstrates the LOCAL-repo form. Because this repository may
+# host only the reusable workflow + config (no Go module at the root yet),
+# the `go` job is guarded by `detect` and runs only when a go.mod exists,
+# while `validate-workflows` lints the workflow YAML on every push/PR.
+name: "CI"
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+
+jobs:
+  # Always validate the workflow files themselves, even with no Go code present.
+  validate-workflows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint workflow files
+        uses: raven-actions/actionlint@v2
+
+  # Detect whether this repo actually contains a Go module at the root.
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      has-go: ${{ steps.check.outputs.has-go }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        run: |
+          if [ -f go.mod ]; then
+            echo "has-go=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has-go=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Run the reusable Go PR-decoration workflow only when there is a Go module.
+  go:
+    needs: detect
+    if: needs.detect.outputs.has-go == 'true'
+    uses: ./.github/workflows/go-pr-decorations.yml
+    secrets: inherit
+    with:
+      go-version: stable

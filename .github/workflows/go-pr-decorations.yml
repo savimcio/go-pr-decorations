@@ -1,0 +1,76 @@
+name: "Go PR Decorations"
+
+on:
+  workflow_call:
+    inputs:
+      go-version:
+        description: "Go version to use (passed to actions/setup-go)."
+        type: string
+        default: "stable"
+        required: false
+      working-directory:
+        description: "Directory containing the Go module."
+        type: string
+        default: "."
+        required: false
+      golangci-lint-version:
+        description: "golangci-lint version (must be v2.x for action v8)."
+        type: string
+        default: "v2.1"
+        required: false
+      upload-coverage:
+        description: "Whether to upload coverage to Codecov."
+        type: boolean
+        default: true
+        required: false
+    secrets:
+      CODECOV_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache: true
+      # golangci-lint-action v8 emits native line-attached annotations,
+      # which surface as inline PR issues on the diff.
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: ${{ inputs.golangci-lint-version }}
+          working-directory: ${{ inputs.working-directory }}
+
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache: true
+      - name: Run tests with coverage
+        run: go test ./... -race -covermode=atomic -coverprofile=coverage.out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: ${{ inputs.working-directory }}/coverage.out
+      - uses: codecov/codecov-action@v5
+        if: ${{ inputs.upload-coverage }}
+        with:
+          files: ${{ inputs.working-directory }}/coverage.out
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
