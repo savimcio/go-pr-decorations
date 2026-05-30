@@ -18,13 +18,10 @@ on:
         type: string
         default: "v2.1"
         required: false
-      upload-coverage:
-        description: "Whether to upload coverage to Codecov."
+      coverage-annotations:
+        description: "Whether to emit per-line 'not covered' annotations on the PR diff."
         type: boolean
         default: true
-        required: false
-    secrets:
-      CODECOV_TOKEN:
         required: false
 
 permissions:
@@ -58,6 +55,8 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ inputs.go-version }}
@@ -68,9 +67,141 @@ jobs:
         with:
           name: coverage
           path: ${{ inputs.working-directory }}/coverage.out
-      - uses: codecov/codecov-action@v5
-        if: ${{ inputs.upload-coverage }}
-        with:
-          files: ${{ inputs.working-directory }}/coverage.out
-          token: ${{ secrets.CODECOV_TOKEN }}
-          fail_ci_if_error: false
+      - name: Annotate uncovered lines on the PR diff
+        if: ${{ github.event_name == 'pull_request' && inputs.coverage-annotations }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          cov_path = "coverage.out"
+          if not os.path.exists(cov_path) or os.path.getsize(cov_path) == 0:
+              sys.exit(0)
+
+          # Module path (working-directory already applies to this step's shell).
+          module = subprocess.run(
+              ["go", "list", "-m"],
+              capture_output=True, text=True, check=True,
+          ).stdout.strip()
+
+          workdir = os.environ.get("WORKING_DIRECTORY", ".").strip()
+          if workdir in ("", "."):
+              workdir = None
+
+          def to_relpath(import_file):
+              # Strip "<module>/" prefix -> path relative to the module root.
+              rel = import_file
+              if rel == module:
+                  rel = ""
+              elif rel.startswith(module + "/"):
+                  rel = rel[len(module) + 1:]
+              # Annotations are repo-root-relative; re-add the working-directory.
+              if workdir:
+                  rel = workdir.rstrip("/") + "/" + rel
+              return rel
+
+          # Parse coverage profile: collect uncovered line numbers per file.
+          uncovered = {}  # relpath -> set(line numbers)
+          block_re = re.compile(
+              r"^(.+):(\d+)\.\d+,(\d+)\.\d+ \d+ (\d+)$"
+          )
+          with open(cov_path) as fh:
+              lines = fh.read().splitlines()
+          for line in lines[1:]:  # skip "mode:" header
+              m = block_re.match(line)
+              if not m:
+                  continue
+              import_file, start, end, count = m.groups()
+              if int(count) != 0:
+                  continue
+              rel = to_relpath(import_file)
+              s = uncovered.setdefault(rel, set())
+              for n in range(int(start), int(end) + 1):
+                  s.add(n)
+
+          if not uncovered:
+              sys.exit(0)
+
+          # Changed new-file line numbers per file from the PR diff.
+          base_sha = os.environ.get("BASE_SHA", "").strip()
+          if not base_sha:
+              sys.exit(0)
+          diff = subprocess.run(
+              ["git", "diff", "--unified=0", base_sha, "HEAD", "--", "*.go"],
+              capture_output=True, text=True, check=False,
+          ).stdout
+
+          changed = {}  # repo-relative path -> set(line numbers)
+          cur = None
+          hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+          for line in diff.splitlines():
+              if line.startswith("+++ "):
+                  path = line[4:].strip()
+                  if path == "/dev/null":
+                      cur = None
+                  else:
+                      if path.startswith("b/"):
+                          path = path[2:]
+                      cur = path
+                      changed.setdefault(cur, set())
+                  continue
+              if cur is None:
+                  continue
+              hm = hunk_re.match(line)
+              if hm:
+                  start = int(hm.group(1))
+                  length = int(hm.group(2)) if hm.group(2) is not None else 1
+                  for n in range(start, start + length):
+                      changed[cur].add(n)
+
+          # Intersect uncovered ∩ changed per file.
+          def collapse(nums):
+              ranges = []
+              for n in sorted(nums):
+                  if ranges and n == ranges[-1][1] + 1:
+                      ranges[-1][1] = n
+                  else:
+                      ranges.append([n, n])
+              return ranges
+
+          all_ranges = []  # (relpath, start, end)
+          for relpath, unc in uncovered.items():
+              chg = changed.get(relpath)
+              if not chg:
+                  continue
+              hit = unc & chg
+              if not hit:
+                  continue
+              for s, e in collapse(hit):
+                  all_ranges.append((relpath, s, e))
+
+          all_ranges.sort()
+          CAP = 50
+          emitted = all_ranges[:CAP]
+          for relpath, s, e in emitted:
+              print(
+                  "::warning file=%s,line=%d,endLine=%d::Not covered by tests"
+                  % (relpath, s, e)
+              )
+
+          omitted = len(all_ranges) - len(emitted)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if omitted > 0 and summary:
+              with open(summary, "a") as fh:
+                  fh.write(
+                      "_%d more uncovered ranges omitted (annotation cap)._\n"
+                      % omitted
+                  )
+          PY
+      - name: Coverage summary
+        if: ${{ always() }}
+        run: |
+          if [ -f coverage.out ]; then
+            total=$(go tool cover -func=coverage.out | tail -1 | awk '{print $NF}')
+            echo "**Total coverage:** $total" >> "$GITHUB_STEP_SUMMARY"
+          fi
